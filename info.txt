@@ -1,0 +1,989 @@
+================================================================================
+ LangOS DISTRIBUTED FILE SYSTEM - TECHNICAL DOCUMENTATION (info.txt)
+================================================================================
+
+Scope of this document
+----------------------
+This file describes ONLY what is present in this repository:
+
+    Makefile, README.md, common.h, common.c,
+    naming_server.c, storage_server.c, client.c, .github/.keep
+
+Every statement here was taken from the source code.
+
+Sections that do not apply to this project have been left out on purpose:
+  - There is no frontend or web UI. The only interface is a terminal client.
+  - There is no HTTP/REST API. All communication uses plain-text messages
+    over raw TCP sockets.
+  - There is no database engine. Metadata is persisted as a binary dump of C
+    structs, and file contents are stored as ordinary files on disk.
+  - There are no environment variables, no third-party services and no
+    external libraries beyond libc and POSIX threads.
+  - There are no automated tests, CI/CD pipelines or deployment configuration.
+
+
+================================================================================
+ 1. PROJECT OVERVIEW
+================================================================================
+
+1.1 Name
+    "LangOS Distributed File System". The name appears in README.md and in the
+    client's output ("Connected to LangOS Distributed File System"). The
+    repository folder is OSN-Distributed_File_System. README.md also has a
+    GitHub Classroom "Review Assignment Due Date" badge, which shows this was
+    built as a course assignment (an Operating Systems and Networks course,
+    judging by the "OSN" prefix).
+
+1.2 What it is, in simple terms
+    It is a small multi-user file-sharing system that runs as three kinds of
+    programs:
+      - a Naming Server (NM), which keeps track of which files exist, who owns
+        them, who may access them, and which server stores them;
+      - one or more Storage Servers (SS), which keep the actual file contents
+        in a directory on disk;
+      - a Client, which is an interactive command prompt where a user types
+        commands such as CREATE, READ, WRITE and DELETE.
+    Users identify themselves by typing a username. They can create text
+    files, edit them sentence by sentence and word by word, share them with
+    other users as read-only or read-write, stream them word by word, undo the
+    last edit, take named checkpoints, organize files into logical folders,
+    and run a file's lines as shell commands.
+
+1.3 Technical summary
+    - Language: C (POSIX / Linux). Windows support was removed; comments in
+      the code say "Windows compatibility removed" and "no WSAStartup needed".
+    - Transport: TCP (IPv4) with AF_INET / SOCK_STREAM sockets.
+    - Concurrency: one detached pthread per accepted connection, in both the
+      NM and the SS. Shared tables are protected by pthread mutexes.
+    - Protocol: space-separated text commands. Replies begin with "ACK ...",
+      "ERROR ..." or "SS_INFO ...", or contain raw data.
+    - The NM resolves file names with a Trie plus a 50-entry LRU cache.
+    - The NM stores metadata in "nm_metadata.dat" in its working directory.
+    - Logging goes to "system.log" in each process's working directory and to
+      stdout.
+    - Text-based concurrency model: a file is split into "sentences" ending in
+      '.', '!' or '?'. Writers lock one sentence each.
+
+1.4 Implementation status (verified by reading the code; a smoke test was run
+    locally, see Section 16)
+
+    Implemented:
+      CREATE, READ, WRITE (sentence and word editing with locks, ending in
+      ETIRW), DELETE, INFO, VIEW (with -a, -l and -al), STREAM, LIST,
+      ADDACCESS -R/-W, REMACCESS, UNDO (one level), EXEC, CREATEFOLDER, MOVE,
+      VIEWFOLDER, CHECKPOINT, VIEWCHECKPOINT, REVERT, LISTCHECKPOINTS,
+      EXIT/QUIT, storage server registration and re-registration, client
+      registration, and NM metadata persistence.
+
+    Partially implemented:
+      - Folders. These are only a "folder" string label in the NM metadata.
+        No directories are created on the storage servers, and MOVE is not
+        saved to disk (see Section 20).
+      - Checkpoints and UNDO backups. They exist only in SS memory and are
+        lost when the SS restarts.
+      - Storage-server liveness. A server is marked inactive only when a
+        connection attempt to it fails. There is no heartbeat.
+      - Client "active" status. It is set on registration and is never
+        cleared when a client exits. It is reset only when the NM restarts.
+
+    Defined but unused (legacy or planned):
+      - In common.h: the MSG_* message-type constants (101-114, 200-203), the
+        ERR_* error codes, and MAX_CLIENTS. The wire protocol uses text
+        keywords instead.
+      - In storage_server.c: nm_handler() (see Section 7.3) and the variable
+        in_write_session.
+      - In naming_server.c: the variable param3 in client_handler.
+
+
+1.5 Target users and use cases
+    Students or users on one machine or a LAN who want to try a distributed,
+    multi-user, concurrently editable text-file store from a terminal.
+
+
+================================================================================
+ 2. TECHNOLOGY STACK
+================================================================================
+
+  Technology               Where / why
+  -----------------------  ------------------------------------------------
+  C (gcc dialect)          All source files.
+  GCC                      Compiler named in the Makefile (CC = gcc). This
+                           documentation was verified with gcc 13.3.0
+                           (Ubuntu). The project does not pin a version.
+  GNU Make                 Makefile: build, run and clean targets.
+  POSIX threads            -pthread / -lpthread. pthread_create and
+                           pthread_detach start the per-connection handlers.
+                           pthread_mutex_t guards the shared arrays.
+  BSD sockets (POSIX)      socket, bind, listen, accept, connect, send, recv,
+                           setsockopt (SO_REUSEADDR, SO_RCVTIMEO, SO_SNDTIMEO),
+                           select (NM CREATE forwarding), getsockname and
+                           inet_ntop (the SS finds its own IP).
+  stdio / dirent / stat    The SS reads and writes files (fopen, fread,
+                           fputs, remove), scans its directory (opendir,
+                           readdir) and creates it (mkdir 0777).
+  popen() / pclose()       The NM runs EXEC commands through the shell.
+  signal() (SIGINT)        The client handles Ctrl+C.
+  usleep()                 STREAM pacing (0.1 s per word) and SS
+                           registration pacing.
+
+  Compiler flags (Makefile): CFLAGS = -Wall -pthread -g, LIBS = -lpthread.
+  There is no package manager and there are no third-party dependencies.
+
+
+================================================================================
+ 3. ARCHITECTURE
+================================================================================
+
+3.1 High-level architecture
+
+```mermaid
+flowchart LR
+    C1[Client process<br/>client.c] -- "1. control cmd (TCP, NM port)" --> NM
+    C2[Client process] -- control cmd --> NM
+    NM[Naming Server<br/>naming_server.c<br/>metadata, ACL, Trie+LRU] -- "SS_INFO ip port" --> C1
+    C1 -- "2. data cmd (read/STREAM/WRITE_*/UNDO/CHECKPOINT...)" --> SS1
+    NM -- "CREATE / DELETE / GETFILE (TCP to SS port)" --> SS1
+    NM -- CREATE / DELETE / GETFILE --> SS2
+    SS1[Storage Server 1<br/>storage_server.c<br/>dir: storage1/] -- REGISTER_SS + file list --> NM
+    SS2[Storage Server 2<br/>dir: storage2/] -- REGISTER_SS + file list --> NM
+    NM --- MD[(nm_metadata.dat)]
+    SS1 --- D1[(storage1/*)]
+    SS2 --- D2[(storage2/*)]
+```
+
+3.2 Roles
+    Naming Server (naming_server.c)
+      - Single central coordinator. It listens on the port given as argv[1].
+      - Holds in memory, each table protected by its own mutex:
+          storage_servers[MAX_STORAGE_SERVERS=20]
+          clients[MAX_CLIENTS=100]
+          files[MAX_FILES=1000]       (FileMetadata)
+          folders[MAX_FOLDERS=100]    (FolderMetadata)
+          a Trie of file names, plus search_cache[CACHE_SIZE=50]
+      - Enforces ownership and access lists.
+      - Handles metadata-only commands itself (VIEW, INFO, LIST, ADDACCESS,
+        REMACCESS, CREATEFOLDER, MOVE, VIEWFOLDER).
+      - For data commands, it checks access and replies "SS_INFO <ip> <port>"
+        so the client can talk to the storage server directly.
+      - Forwards CREATE and DELETE to the SS. Fetches content (GETFILE) to
+        refresh word and character counts, and to run EXEC.
+
+    Storage Server (storage_server.c)
+      - Usage: storage_server <nm_ip> <nm_port> <client_port> <root_path>
+      - Stores each file as <root_path>/<filename>.
+      - Keeps an in-memory FileData cache per file: content, a one-level
+        backup, sentence locks and checkpoints.
+      - Listens on <client_port> for both clients AND the NM. The variable
+        nm_comm_port is set equal to client_port, so both use the same port.
+
+    Client (client.c)
+      - Usage: client <nm_ip> <nm_port>
+      - Asks for a username and registers with the NM. Then it runs a REPL
+        loop that reads commands from the "Client> " prompt.
+      - Each command opens a new TCP connection to the NM, and to an SS if
+        needed. The connection is closed when the command finishes.
+
+3.3 Connection model
+    - NM: every accepted connection carries exactly ONE command. The handler
+      replies and then closes the socket (client_handler in naming_server.c).
+    - SS: a connection carries one command and is then closed. The exception
+      is a WRITE session: the socket stays open for WRITE_START, any number of
+      WRITE_UPDATE messages, and WRITE_END. The lock owner is identified by
+      the socket file descriptor (SentenceLock.session_fd).
+    - Message framing: each message is assumed to arrive in a single recv()
+      call of up to MAX_BUFFER (8192) bytes. There is no length prefix and no
+      delimiter. During registration the SS sleeps between sends
+      (usleep 50 ms, then 100 ms per file name) to reduce the chance that TCP
+      merges messages together.
+
+3.4 Request lifecycle (generic data command, e.g. READ)
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as client.c
+    participant N as naming_server.c
+    participant S as storage_server.c
+    U->>C: READ a.txt
+    C->>N: "READ <user> a.txt"
+    N->>N: find_file_index (LRU cache -> Trie)
+    N->>N: check_access(required=1)
+    N->>S: "GETFILE a.txt" (refresh word/char counts)
+    S-->>N: file content
+    N-->>C: "SS_INFO <ip> <port>"
+    C->>S: "read a.txt"
+    S->>S: load_file_from_disk
+    S-->>C: content (or "ERROR ...")
+    C-->>U: prints content
+```
+
+
+================================================================================
+ 4. FOLDER AND FILE STRUCTURE
+================================================================================
+
+  OSN-Distributed_File_System/
+  |-- Makefile            Essential. Build, run and clean targets.
+  |-- README.md           User-facing overview, commands, examples.
+  |-- common.h            Essential. Shared constants, structs, log prototypes.
+  |-- common.c            Essential. Logging and timestamp helpers.
+  |-- naming_server.c     Essential. Naming Server program (1171 lines).
+  |-- storage_server.c    Essential. Storage Server program (981 lines).
+  |-- client.c            Essential. Interactive client program (1004 lines).
+  |-- .github/.keep       Empty placeholder that keeps .github/ in git.
+  `-- info.txt            This document.
+
+  Generated at runtime (removed by "make clean"):
+    naming_server, storage_server, client     compiled binaries
+    system.log                                appended log (per process cwd)
+    nm_metadata.dat                           NM persisted metadata
+    storage1/, storage2/, ... (storage[0-9]*) SS root directories
+
+  Git note: the last commit ("llm") added an llm/ folder of PNG screenshots.
+  In the current working tree those files are deleted and the deletion is
+  staged. The folder does not exist on disk, and no code refers to it.
+
+4.1 common.h
+    - Includes the standard and POSIX headers used by all three programs.
+    - Size limits: MAX_BUFFER 8192, MAX_PATH 512, MAX_FILENAME 256,
+      MAX_USERNAME 64, MAX_CLIENTS 100, MAX_STORAGE_SERVERS 20,
+      MAX_FILES 1000, MAX_SENTENCE_LENGTH 4096, MAX_ACCESS_USERS 50,
+      MAX_FOLDERS 100, MAX_CHECKPOINTS 20.
+    - ERR_* and MSG_* constants. Defined, but not used anywhere in the code.
+    - Structs:
+        AccessInfo        { username, access_type (1=read, 2=read+write) }
+        FileMetadata      { filename, owner, created, last_modified,
+                            last_accessed, word_count, char_count,
+                            access_list[50], access_count, ss_index, folder }
+        FolderMetadata    { foldername, owner, created }
+        CheckpointData    { tag, content[8192], timestamp }  (used by the SS)
+        StorageServerInfo { ip, nm_port, client_port, active, root_path }
+        ClientInfo        { username, ip, port, active }
+    - Prototypes: log_message, log_detailed, get_timestamp.
+
+4.2 common.c
+    - get_timestamp(): formats the local time as "%Y-%m-%d %H:%M:%S".
+    - log_message(component, msg): appends "[ts] [component] msg" to
+      system.log and prints the same line to stdout.
+    - log_detailed(component, msg, username, ip, port): like log_message, and
+      also appends "[User: .., IP: .., Port: ..]" for whichever fields are
+      given.
+    - Linked into all three binaries.
+
+4.3 naming_server.c (main functions)
+    Trie and cache:
+      create_trie_node, trie_insert, trie_search, free_trie, rebuild_trie
+        A 128-way Trie keyed on ASCII characters (characters >= 128 are
+        skipped on insert). A node stores the file_index of the name that
+        ends there.
+      find_file_index(name)
+        Checks the LRU cache first (linear scan over up to 50 entries, which
+        also refreshes the entry's timestamp). On a miss it searches the Trie,
+        confirms files[idx].filename matches, and inserts the result into the
+        cache, evicting the entry with the oldest timestamp when full.
+        rebuild_trie() frees and rebuilds the Trie and clears the cache. It is
+        called after DELETE, because deleting shifts array indices, and after
+        loading metadata.
+    Access:
+      check_access(idx, user, required)
+        The owner always passes. Otherwise the user's access_type must be at
+        least `required` (1 = read, 2 = write).
+    Persistence:
+      save_metadata()
+        Writes nm_metadata.dat in binary: file_count followed by
+        FileMetadata[], folder_count followed by FolderMetadata[],
+        client_count followed by ClientInfo[].
+      load_metadata()
+        Reads the same layout, marks every client inactive and rebuilds the
+        Trie. Called once at startup.
+    Handlers (one per command):
+      handle_register_ss, handle_register_client, handle_view_files,
+      handle_create_file, handle_delete_file, handle_info_file,
+      handle_list_users, handle_add_access, handle_rem_access,
+      handle_get_ss_info (READ/STREAM/WRITE/UNDO), handle_exec_file,
+      handle_create_folder, handle_move_file, handle_view_folder,
+      refresh_file_metadata (WRITE_DONE), update_file_metadata (counts words
+      and characters, and sets last_modified).
+    Dispatcher: client_handler(), the per-connection thread.
+    main(): binds INADDR_ANY:<port> (SO_REUSEADDR, backlog 50), logs startup,
+            calls load_metadata(), then runs an accept loop that starts one
+            detached thread per connection.
+
+4.4 storage_server.c (main functions)
+    Data: FileData files[MAX_FILES] = { filename, content[8192],
+          backup_content[8192], sentence_locks[100], lock_count, has_backup,
+          checkpoints[20], checkpoint_count }, all protected by one global
+          file_mutex.
+    Disk I/O:  save_file_to_disk, load_file_from_disk (reads at most
+               8191 bytes), find_file (linear search).
+    Parsing:   split_into_sentences
+                 Splits after every '.', '!' or '?' and keeps the delimiter.
+                 Leftover text without a delimiter becomes the last sentence.
+                 At most 100 sentences.
+               split_into_words
+                 Splits on ' ' only. At most 100 words of 255 characters each.
+    Handlers:  handle_create, handle_delete, handle_read, handle_stream,
+               handle_write_start, handle_write_update, handle_write_end,
+               handle_undo, handle_getfile, handle_checkpoint,
+               handle_viewcheckpoint, handle_revert, handle_listcheckpoints.
+    Threads:   client_handler()
+                 Dispatcher for every connection on client_port, from both
+                 clients and the NM.
+               nm_handler()
+                 Listens on the socket that was used for registration. In
+                 practice it never receives commands, because the NM closes
+                 that connection after replying ACK. This is effectively
+                 legacy code.
+    Startup:   scan_files()
+                 Loads every regular file in root_path into memory.
+               main()
+                 mkdir(root_path), scan_files, connect to the NM, find the
+                 local IP with getsockname, send
+                 "REGISTER_SS <ip> <port> <port> <root> <n>" followed by n
+                 file names, print the NM's ACK, start nm_handler, then run
+                 the accept loop on client_port.
+
+4.5 client.c
+    Globals: username, nm_ip, nm_port, running (cleared by SIGINT).
+    connect_to_nm()
+        Opens a new TCP connection to the NM.
+    connect_to_ss(ip, port)
+        Opens a TCP connection to an SS with 3 s send and receive timeouts.
+    One cmd_* function per command:
+        cmd_view, cmd_create, cmd_delete, cmd_read, cmd_write, cmd_info,
+        cmd_stream, cmd_list, cmd_addaccess, cmd_remaccess, cmd_exec,
+        cmd_undo, cmd_createfolder, cmd_move, cmd_viewfolder, cmd_checkpoint,
+        cmd_viewcheckpoint, cmd_revert, cmd_listcheckpoints
+    process_command()
+        Parses the first word and dispatches. EXIT and QUIT call exit(0).
+    main()
+        Reads the username, sends "REGISTER_CLIENT <user> 127.0.0.1 0" (the IP
+        and port are hard-coded), installs the SIGINT handler, then runs the
+        REPL.
+    Output convention: on "ERROR <msg>" the client prints <msg>. On
+    "ACK <msg>" it prints <msg> (it skips the first 4 characters).
+
+
+================================================================================
+ 5. NETWORK PROTOCOL REFERENCE (replaces "API endpoints")
+================================================================================
+
+All messages are ASCII strings sent with send(). There is no trailing newline
+and no length prefix.
+
+5.1 Client -> Naming Server (one command per connection)
+
+  Message                               Access needed    NM handler / result
+  ------------------------------------  ---------------  ---------------------------
+  REGISTER_CLIENT <user> <ip> <port>    none             handle_register_client
+                                                         -> "ACK Client registered:
+                                                         <u>" or "ACK Client
+                                                         reconnected: <u>"
+  VIEW <user> [flags]                   none             handle_view_files. Flag
+                                                         "a" = all files, "l" =
+                                                         table (Filename, Words,
+                                                         Chars, Last Access Time,
+                                                         Owner)
+  CREATE <user> <file>                  none             handle_create_file ->
+                                                         "ACK File Created
+                                                         Successfully!" or "ERROR
+                                                         File already exists"
+  DELETE <user> <file>                  owner            handle_delete_file
+  INFO <user> <file>                    read (1)         handle_info_file
+                                                         (owner, created,
+                                                         modified, size, access
+                                                         list, last accessed)
+  LIST <user>                           none             handle_list_users (users
+                                                         with active=1)
+  ADDACCESS <user> -R|-W <file> <tgt>   owner            handle_add_access. "-W"
+                                                         gives 2, anything else
+                                                         gives 1
+  REMACCESS <user> <file> <tgt>         owner            handle_rem_access
+  READ|STREAM <user> <file>             read (1)         handle_get_ss_info ->
+                                                         "SS_INFO <ip> <port>"
+  WRITE|UNDO <user> <file>              write (2)        handle_get_ss_info ->
+                                                         "SS_INFO <ip> <port>"
+  WRITE_DONE <user> <file>              none             refresh_file_metadata ->
+                                                         "ACK Metadata refreshed"
+  EXEC <user> <file>                    read (1)         handle_exec_file -> the
+                                                         combined command output
+  CREATEFOLDER <user> <folder>          none             handle_create_folder
+  MOVE <user> <file> <folder>           owner            handle_move_file
+  VIEWFOLDER <user> <folder>            none             handle_view_folder
+
+  Common NM error strings: "ERROR File not found", "ERROR Permission denied",
+  "ERROR Permission denied - not owner", "ERROR File already exists",
+  "ERROR Storage server is currently unavailable", "ERROR Folder already
+  exists", "ERROR Folder not found", "ERROR Failed to execute or no output".
+  Unknown commands get no reply; the NM simply closes the socket.
+
+5.2 Storage Server -> Naming Server (registration)
+    "REGISTER_SS <ip> <nm_port> <client_port> <root_path> <num_files>"
+    followed by <num_files> separate sends, each containing one file name.
+    The NM sets a 5 s receive timeout per name, adds unknown files with owner
+    "system" (or updates ss_index for known ones), and replies
+    "ACK SS registered: <n> files". A server with the same
+    (ip, nm_port, client_port) is reused and marked active again.
+
+5.3 Naming Server -> Storage Server (connects to the SS client_port)
+    "CREATE <file>"   -> "ACK Created" or "ERROR File exists". The NM waits
+                         up to 2 s (select). The client gets "ACK" no matter
+                         what the SS returned.
+    "DELETE <file>"   -> "ACK Deleted" or "ERROR File not found" (2 s
+                         timeouts). The NM removes its metadata either way.
+    "GETFILE <file>"  -> raw content, or "ERROR File not found" if the file is
+                         not in the SS's in-memory table.
+
+5.4 Client -> Storage Server
+    "read <file>"                 (lowercase) -> content or "ERROR File not
+                                  found"
+    "STREAM <file>"               -> each word sent separately, with a 0.1 s
+                                  pause and a " " between words, then
+                                  "\nSTOP"
+    "WRITE_START <file> <sent_idx> <user>"
+                                  -> "ACK Lock acquired for sentence N" or an
+                                  error (see 9.3)
+    "WRITE_UPDATE <file> <word_idx> <content...>"
+                                  -> "ACK Updated" or "ERROR ..."
+                                  (same socket)
+    "WRITE_END <file>"            -> "ACK Write Successful!" (same socket,
+                                  which is then closed)
+    "UNDO <file>"                 -> "ACK Undo Successful!" or "ERROR No
+                                  changes to undo"
+    "CHECKPOINT <file> <tag>"     -> "ACK Checkpoint created successfully!"
+    "VIEWCHECKPOINT <file> <tag>" -> checkpoint content or "ERROR Checkpoint
+                                  not found"
+    "REVERT <file> <tag>"         -> "ACK Reverted to checkpoint successfully!"
+    "LISTCHECKPOINTS <file>"      -> "--> <tag> (<time>)" lines or
+                                  "(no checkpoints)"
+    The SS client_handler also accepts CREATE, DELETE and GETFILE on this
+    port; this is how the NM reaches it. Any unknown command closes the
+    connection.
+
+    Permission checks for checkpoint commands are made at the NM by reusing
+    other commands. CHECKPOINT and REVERT ask the NM with "WRITE" (write
+    access needed). VIEWCHECKPOINT and LISTCHECKPOINTS ask with "READ" (read
+    access needed). The SS itself checks no permissions.
+
+
+================================================================================
+ 6. DATA STORAGE AND PERSISTENCE
+================================================================================
+
+6.1 Naming Server: nm_metadata.dat (binary, in the NM's working directory)
+      int file_count;    FileMetadata    files[file_count];
+      int folder_count;  FolderMetadata  folders[folder_count];
+      int client_count;  ClientInfo      clients[client_count];
+    The file is raw struct memory, so it is only portable between builds that
+    use the same struct layout.
+    save_metadata() is called after: CREATE, DELETE, CREATEFOLDER, and new
+    client registration.
+    It is NOT called after: ADDACCESS, REMACCESS, MOVE, or metadata refreshes.
+    Those changes reach disk only when one of the saving operations above
+    happens later.
+    Storage server records are not persisted. They are rebuilt when each SS
+    registers again.
+
+6.2 Logical entity relationships
+
+```mermaid
+erDiagram
+    FILEMETADATA ||--o{ ACCESSINFO : "access_list (max 50)"
+    FILEMETADATA }o--|| STORAGESERVERINFO : "ss_index"
+    FILEMETADATA }o--o| FOLDERMETADATA : "folder (name string, '' = root)"
+    CLIENTINFO ||--o{ FILEMETADATA : "owner (username string)"
+    FILEDATA_SS ||--o{ SENTENCELOCK : "sentence_locks (max 100)"
+    FILEDATA_SS ||--o{ CHECKPOINTDATA : "checkpoints (max 20)"
+```
+    Relationships are by array index (ss_index) or by matching name strings.
+    There is no referential integrity. For example, an access entry may name
+    a user who never registered.
+
+6.3 Storage Server
+    - Each file's content is the plain-text file <root_path>/<filename>.
+    - The in-memory FileData holds the content, the one-level UNDO backup, the
+      locks and the checkpoints. Backups and checkpoints are NEVER written to
+      disk.
+    - Most operations re-read the file from disk before acting
+      (load_file_from_disk), so the disk copy is the source of truth for
+      reads.
+    - Size limit: content is capped at MAX_BUFFER - 1 = 8191 bytes on read.
+
+
+================================================================================
+ 7. AUTHENTICATION AND AUTHORIZATION
+================================================================================
+
+7.1 Authentication
+    There is none. The username typed at startup is trusted. Every later
+    command sends that username in plain text, and the NM believes it. There
+    are no passwords, tokens, sessions or encryption. README.md lists this as
+    a limitation ("usernames are trusted").
+
+7.2 Authorization (enforced in naming_server.c only)
+    - Owner: the user who sent CREATE. Files found during SS registration get
+      owner "system".
+    - Owner-only actions: DELETE, ADDACCESS, REMACCESS, MOVE.
+    - Read (1) or above: INFO, READ, STREAM, EXEC, VIEWCHECKPOINT,
+      LISTCHECKPOINTS.
+    - Write (2): WRITE, UNDO, CHECKPOINT, REVERT.
+    - No access check: VIEW, LIST, CREATE, CREATEFOLDER, VIEWFOLDER. Note that
+      "VIEW -a" lists every file name in the system.
+    - The SS does not check access. Any process that can reach an SS port can
+      send it commands directly.
+
+
+================================================================================
+ 8. FEATURE-BY-FEATURE DOCUMENTATION
+================================================================================
+
+8.1 Registration
+    Client: main() -> REGISTER_CLIENT -> NM handle_register_client. The NM
+      adds or updates the user in clients[] and saves metadata if the user is
+      new.
+    SS: main() -> REGISTER_SS -> NM handle_register_ss (see 5.2).
+
+8.2 CREATE <file>
+    client cmd_create -> NM handle_create_file. Under file_mutex the NM:
+      1. Rejects the name if it already exists.
+      2. Picks the SS with the fewest files.
+      3. Fills in FileMetadata (owner = user, folder = root).
+      4. Inserts the name into the Trie.
+      5. Calls save_metadata().
+      6. Sends "CREATE <file>" to the SS (if any SS exists).
+    The SS creates an empty file on disk. The client prints "File Created
+    Successfully!".
+    Edge case: if no SS is registered, the metadata is still created with
+    ss_index 0, and later READ/WRITE calls report "Storage server is currently
+    unavailable".
+
+8.3 READ <file>
+    See the sequence diagram in 3.4. An empty file is printed as an empty
+    line.
+
+8.4 WRITE <file> <sentence_idx>   (interactive; ends with ETIRW)
+
+```mermaid
+sequenceDiagram
+    participant C as client
+    participant N as NM
+    participant S as SS
+    C->>N: WRITE <user> <file>
+    N-->>C: SS_INFO ip port  (requires write access)
+    C->>S: WRITE_START <file> <sent_idx> <user>
+    S->>S: validate index, check lock, add lock(session_fd), backup=content
+    S-->>C: ACK Lock acquired
+    loop each line "<word_idx> <content>"
+        C->>S: WRITE_UPDATE <file> <word_idx> <content>
+        S->>S: insert words into in-memory sentence
+        S-->>C: ACK Updated / ERROR ...
+    end
+    C->>S: WRITE_END <file>   (user typed ETIRW)
+    S->>S: remove lock, save content to disk
+    S-->>C: ACK Write Successful!
+    C->>N: WRITE_DONE <user> <file>
+    N->>S: GETFILE -> update word/char counts
+```
+    Rules (handle_write_start and handle_write_update):
+      - Sentence index is 0-based and must be in 0..sentence_count. Using
+        index sentence_count appends a new sentence, which is allowed only
+        if the previous sentence ends with '.', '!' or '?'.
+      - Only one lock per sentence. Different users can lock different
+        sentences of the same file at the same time.
+      - Word index is 1-based and must be in 1..word_count+1. The given
+        content (which may be several words) is INSERTED before that word.
+        Existing words are not replaced. The sentence's ending delimiter
+        stays at the end.
+      - When appending a new sentence, the content is added to the end of the
+        file after a space, and word_idx is ignored.
+      - Sentences are joined back together with a single space between them.
+      - Lines the client cannot parse as "<int> <text>" are ignored silently.
+      - The UNDO backup is taken at WRITE_START.
+    Smoke-test example: after "Hello world.", running WRITE 0 then "2 big"
+    produced "Hello big world.".
+
+8.5 UNDO <file>
+    The NM checks write access, then the SS replaces content with
+    backup_content, saves it to disk and clears has_backup. Only one level
+    is kept. The backup is per file, not per user, and is overwritten by the
+    next WRITE_START.
+
+8.6 STREAM <file>
+    The NM checks read access, then the SS sends the file word by word, with
+    a 0.1 s pause per word, and finishes with "\nSTOP". The client prints the
+    text as it arrives and stops when it sees "STOP". Because of this, a file
+    that contains the word "STOP" ends the stream early.
+
+8.7 DELETE <file>
+    Owner only. The NM sends "DELETE" to the SS, which removes the file from
+    disk and memory. The NM then shifts its files[] array, rebuilds the Trie,
+    clears the cache and saves metadata. The NM removes its metadata even if
+    the SS could not be reached.
+
+8.8 INFO, VIEW, LIST
+    INFO:  needs read access. Shows owner, created and modified times, size
+           (char_count), the access list (owner shown as RW) and the last
+           access time.
+    VIEW:  without -a, shows files the user owns or can read. -a shows all
+           files. -l shows a table.
+    LIST:  shows usernames whose active flag is 1.
+    Word and character counts are refreshed only on READ, STREAM, WRITE or
+    UNDO (via the GETFILE in handle_get_ss_info) and on WRITE_DONE.
+
+8.9 ADDACCESS -R|-W <file> <user> and REMACCESS <file> <user>
+    Owner only. ADDACCESS updates an existing entry or appends a new one (up
+    to 50). REMACCESS removes the entry. Neither change is saved to disk
+    straight away (see 6.1).
+
+8.10 EXEC <file>
+    Needs read access. The NM (not the SS and not the client) fetches the
+    content with GETFILE, splits it on newlines, and runs EACH LINE with
+    popen() in the NM's shell and working directory. It concatenates the
+    output (up to 4 x 8192 bytes) and sends it back. Note that WRITE joins
+    content with spaces and does not add newlines, so in practice a file
+    written through WRITE is usually a single line.
+
+8.11 Folders: CREATEFOLDER, MOVE, VIEWFOLDER
+    A folder is only a name in folders[]. MOVE (owner only) sets
+    files[i].folder = name. VIEWFOLDER lists the files whose folder field
+    matches. File names stay globally unique, and nothing changes on the SS
+    disk. VIEWFOLDER does not check access.
+
+8.12 Checkpoints: CHECKPOINT, VIEWCHECKPOINT, REVERT, LISTCHECKPOINTS
+    Stored in SS memory per file, up to 20, each a full copy of the content
+    plus a tag and a timestamp. If a tag is used twice, both copies are kept
+    and VIEWCHECKPOINT/REVERT use the first match. REVERT overwrites the file
+    on disk; it does not touch the UNDO backup. All checkpoints are lost when
+    the SS restarts.
+
+8.13 Load balancing and failure handling
+    - CREATE puts the new file on the SS that holds the fewest files.
+    - An SS is marked inactive when the NM cannot connect to it during
+      READ/WRITE/STREAM/UNDO or WRITE_DONE. When the same server registers
+      again, it is marked active again.
+    - There is no replication: every file exists on exactly one SS.
+
+
+================================================================================
+ 9. ERROR HANDLING AND LOGGING
+================================================================================
+
+9.1 Approach
+    Errors travel as "ERROR <message>" strings. The client strips the
+    "ERROR " prefix and prints the rest. Socket timeouts are set in several
+    places: 2 s on NM->SS calls, 3 s on client->SS calls, and 5 s per file
+    name during SS registration. Many socket and file calls ignore their
+    return values.
+
+9.2 Client-side messages
+    "ERROR: Storage server is not available. Please ensure storage server is
+    running.", "ERROR: Cannot connect to storage server. File may be on a
+    server that is currently down.", "ERROR: Storage server disconnected or
+    not responding.", "Unknown command: <cmd>", "No response from naming
+    server", "Invalid SS_INFO format: ...".
+
+9.3 SS write errors
+    "Sentence index out of range", "Cannot create new sentence: previous
+    sentence missing delimiter", "Sentence <n> is locked by user '<u>'",
+    "Maximum concurrent write sessions reached", "Word index out of range",
+    "Invalid state - no active write session[ for this connection]",
+    "No active write lock for this connection".
+
+9.4 Logging
+    log_message and log_detailed (common.c) write to ./system.log and to
+    stdout. Component tags are [NM] and [SS]. The client does not log. Logged
+    events include: server start, metadata saved or loaded, SS registration,
+    client registration and reconnection, and file
+    create/delete/read/stream/write/undo/checkpoint/revert. When the NM and
+    an SS run from the same directory, they append to the same system.log.
+
+
+================================================================================
+ 10. SECURITY OBSERVATIONS (based on code inspection; no protections are
+     claimed beyond what is listed)
+================================================================================
+
+    Present:
+      - Owner and access-list checks at the NM (Section 7.2).
+      - Bounded copying in some places (snprintf in common.c and in SS
+        paths; strncpy for sentences).
+
+    Gaps visible in the code:
+      - No authentication. Anyone can claim any username.
+      - No encryption. All traffic is plain-text TCP.
+      - The SS does not check permissions. A raw connection to an SS port
+        can read, write, undo or revert any file.
+      - EXEC runs file contents as shell commands on the NAMING SERVER host
+        through popen(). Any user with read access to a file can run
+        arbitrary commands with the NM process's privileges.
+      - File names are not sanitized. The SS builds "<root>/<filename>", so a
+        name containing "../" could reach files outside root_path. Names are
+        read with sscanf("%s") and so cannot contain spaces.
+      - sscanf("%s") into fixed buffers without width limits, and
+        strcpy/strcat/sprintf into fixed buffers (for example VIEW and EXEC
+        output). Very long input can overflow these buffers; gcc -Wall
+        already reports format-overflow warnings at naming_server.c:508 and
+        client.c:314.
+      - The SS creates its root directory with mode 0777.
+      - Client cmd_* functions write buffer[bytes] = '\0' without checking
+        for bytes < 0 in several places (e.g. cmd_view, cmd_create), which
+        is undefined behaviour if recv fails.
+
+
+================================================================================
+ 11. INSTALLATION AND LOCAL SETUP
+================================================================================
+
+    Prerequisites: Linux (or another POSIX system with pthreads and BSD
+    sockets), gcc, and make.
+
+    Build:
+      make            # builds naming_server, storage_server and client
+                      # (gcc -Wall -pthread -g ... common.c -lpthread)
+
+    Run (start each in its own terminal, in this order):
+      ./naming_server 8080                                  # or: make run_nm
+      mkdir -p storage1 && ./storage_server 127.0.0.1 8080 9001 storage1
+                                                            # or: make run_ss1
+      mkdir -p storage2 && ./storage_server 127.0.0.1 8080 9002 storage2
+                                                            # or: make run_ss2
+      ./client 127.0.0.1 8080                               # or: make run_client
+      (then type a username at the prompt)
+
+    Argument meanings:
+      naming_server  <port>
+      storage_server <nm_ip> <nm_port> <client_port> <root_path>
+                     (the SS creates root_path itself if it is missing)
+      client         <nm_ip> <nm_port>
+
+    Startup order matters: the NM must be running first. The SS exits with
+    "Cannot connect to naming server" otherwise.
+
+    Clean:
+      make clean      # removes the binaries, system.log, nm_metadata.dat and
+                      # every storage[0-9]* directory. WARNING: this deletes
+                      # all stored files and metadata.
+
+    Multi-machine use: the SS registers the local IP of the socket it used to
+    reach the NM (getsockname), so clients on other machines can reach it if
+    networking allows. Every server binds INADDR_ANY.
+
+
+================================================================================
+ 12. BUILD, DEPLOYMENT, CI
+================================================================================
+    - The only build system is the Makefile. There is no install target and
+      no separate release or debug builds (-g is always on).
+    - Deployment configuration, containers, CI/CD pipelines: not identified
+      in the current codebase. The .github/ folder holds only an empty .keep
+      file.
+
+
+================================================================================
+ 13. TESTING
+================================================================================
+    - Automated tests: none. The repository has no test files, test framework
+      or test target.
+    - Manual verification done while writing this document (2026-12-17,
+      gcc 13.3.0, Linux):
+        * All three binaries compiled without errors. Warnings: unused
+          variables param3 and in_write_session, and two -Wformat-overflow
+          warnings.
+        * A local session with one NM, one SS and two clients succeeded:
+          CREATE, WRITE (insert), READ, a second WRITE, UNDO, INFO, VIEW -l,
+          CHECKPOINT, LISTCHECKPOINTS, CREATEFOLDER, MOVE, VIEWFOLDER and
+          LIST. A second user correctly got "Permission denied" on READ and
+          "Permission denied - not owner" on DELETE.
+      This was a manual smoke test, not a test suite. Concurrent writes,
+      STREAM, EXEC, REVERT and SS restart were not exercised.
+    - Known gaps: no unit tests for the sentence and word parsing, nothing
+      for concurrency or locking, nothing for persistence.
+
+
+================================================================================
+ 14. DESIGN DECISIONS AND PATTERNS
+================================================================================
+    Visible in the code or README:
+      - Separation of control and data: the NM handles metadata and
+        permissions, while file data flows directly between client and SS
+        (SS_INFO redirection).
+      - Thread-per-connection servers with coarse-grained mutexes: one mutex
+        per NM table, and one global mutex for all files on the SS.
+      - Short-lived connections, one command each. This keeps the NM
+        stateless per request.
+      - Trie plus LRU cache for name lookup. The README states the goal as
+        "O(m) lookup where m = filename length".
+      - Sentence-level locking so that several users can edit one file at
+        the same time.
+      - Fixed-size static arrays everywhere; no dynamic data structures other
+        than the Trie nodes.
+    Observations:
+      - Array deletion shifts elements, which changes indices. This is why
+        the Trie and cache are rebuilt after DELETE.
+      - The NM holds file_mutex while doing network I/O to an SS (CREATE,
+        DELETE, and the GETFILE in handle_get_ss_info), which serializes
+        those operations across all clients for up to the 2 s timeout.
+
+
+================================================================================
+ 15. KNOWN ISSUES AND LIMITATIONS (each one traced to code)
+================================================================================
+    There are no TODO or FIXME comments in the code.
+
+     1. Locks can stay held forever. If a client disconnects during WRITE
+        without sending ETIRW, the SS lock is never released, because
+        client_handler just exits. That sentence stays locked until the SS
+        restarts. The client's Ctrl+C handler only sets a flag.
+     2. Uncommitted edits are shared. WRITE_UPDATE changes the shared
+        in-memory content, and any WRITE_END on the file (from any session)
+        saves all pending edits to disk. Separately, every WRITE_START calls
+        load_file_from_disk, which replaces the in-memory content, so edits
+        another session has not yet saved can be lost.
+     3. ADDACCESS, REMACCESS and MOVE do not call save_metadata().
+     4. Files picked up during SS registration are owned by "system", so no
+        real user can DELETE them, change their access, or (unless granted
+        access) read them. An NM restart restores the original owners from
+        nm_metadata.dat, because a known file name only has its ss_index
+        updated.
+     5. LIST shows every user who has registered since the NM started, even
+        after they exit, because active is never cleared on disconnect.
+     6. The client registers with the hard-coded IP and port "127.0.0.1 0".
+     7. The message framing assumes one recv() equals one message. Content
+        longer than one segment, or coalesced messages, can be cut short or
+        merged. File size is effectively limited to 8191 bytes.
+     8. handle_get_ss_info and refresh_file_metadata treat an SS reply of
+        "ERROR File not found" as file content when counting words and
+        characters.
+     9. The STREAM client stops at the first chunk containing "STOP", even if
+        the file itself contains that word.
+    10. EXEC only splits on '\n', but WRITE never adds newlines.
+    11. Hard limits: 100 sentences per file, 100 words per sentence, 20
+        storage servers, 1000 files, 50 ACL entries per file, 20
+        checkpoints per file. There is no bounds check on folder_count,
+        file_count or access_count before appending in the NM.
+    12. UNDO backups and checkpoints live only in SS memory.
+    13. Unused code: the MSG_* and ERR_* constants, nm_handler's command
+        path, param3, and in_write_session.
+    14. Single NM with no replication or fault tolerance (also stated in the
+        README).
+
+
+================================================================================
+ 16. FUTURE IMPROVEMENTS (SUGGESTIONS ONLY - NOT IMPLEMENTED)
+================================================================================
+    High priority / correctness:
+      - Release sentence locks when a session's socket closes. Keep pending
+        edits per session and apply them at WRITE_END.
+      - Call save_metadata() after ADDACCESS, REMACCESS and MOVE.
+      - Add length-prefixed or delimited message framing, and loop on recv.
+    Security:
+      - Add authentication. Make the SS verify a token issued by the NM.
+      - Remove EXEC or sandbox it, and sanitize file names (reject "/"
+        and "..").
+      - Add width limits to sscanf and use bounded string functions.
+    Architecture / scalability:
+      - Add per-file locks on the SS instead of one global mutex, and avoid
+        holding the NM file_mutex during network I/O.
+      - Add heartbeats for SS liveness, plus optional replication.
+      - Persist checkpoints and UNDO history.
+    Testing:
+      - Add unit tests for split_into_sentences, split_into_words and the
+        write insertion logic, plus a scripted integration test like the
+        smoke test in Section 13.
+
+
+================================================================================
+ 17. COMMAND QUICK REFERENCE
+================================================================================
+    Build / run (from the Makefile):
+      make | make clean | make run_nm | make run_ss1 | make run_ss2 |
+      make run_client
+    Lint, format, migrations, seeding: not identified in the current
+    codebase.
+
+    Client commands (client.c process_command):
+      VIEW [-a|-l|-al]                 CREATE <f>          DELETE <f>
+      READ <f>                         STREAM <f>          INFO <f>
+      WRITE <f> <sentence_idx>  then lines "<word_idx> <text>", end with ETIRW
+      UNDO <f>                         EXEC <f>            LIST
+      ADDACCESS -R|-W <f> <user>       REMACCESS <f> <user>
+      CREATEFOLDER <d>                 MOVE <f> <d>        VIEWFOLDER <d>
+      CHECKPOINT <f> <tag>             VIEWCHECKPOINT <f> <tag>
+      REVERT <f> <tag>                 LISTCHECKPOINTS <f>
+      EXIT | QUIT | Ctrl+C
+
+
+================================================================================
+ 18. FILE DEPENDENCIES
+================================================================================
+
+```mermaid
+flowchart TD
+    H[common.h] --> CC[common.c]
+    H --> NMs[naming_server.c]
+    H --> SSs[storage_server.c]
+    H --> CLs[client.c]
+    CC -. linked into .-> NMb[naming_server binary]
+    CC -. linked into .-> SSb[storage_server binary]
+    CC -. linked into .-> CLb[client binary]
+    MK[Makefile] --> NMb & SSb & CLb
+```
+    - The three programs never include each other. They are coupled only
+      through the text protocol in Section 5, so a command keyword change
+      must be made in the client, the NM and the SS together.
+    - Client to NM handler mapping:
+        cmd_view        -> handle_view_files
+        cmd_create      -> handle_create_file
+        cmd_delete      -> handle_delete_file
+        cmd_info        -> handle_info_file
+        cmd_list        -> handle_list_users
+        cmd_addaccess   -> handle_add_access
+        cmd_remaccess   -> handle_rem_access
+        cmd_read, cmd_stream, cmd_viewcheckpoint, cmd_listcheckpoints
+                        -> handle_get_ss_info(read)
+        cmd_write, cmd_undo, cmd_checkpoint, cmd_revert
+                        -> handle_get_ss_info(write)
+        cmd_write (after ETIRW) -> refresh_file_metadata
+        cmd_exec        -> handle_exec_file
+        cmd_createfolder, cmd_move, cmd_viewfolder
+                        -> the matching folder handlers
+    - NM to SS: handle_create_file -> SS handle_create;
+      handle_delete_file -> handle_delete; handle_get_ss_info,
+      refresh_file_metadata and handle_exec_file -> handle_getfile.
+    - Client to SS: cmd_read -> handle_read; cmd_stream -> handle_stream;
+      cmd_write -> handle_write_start/update/end; cmd_undo -> handle_undo;
+      the checkpoint commands -> the matching SS checkpoint handlers.
+
+
+================================================================================
+ 19. SUMMARY
+================================================================================
+    What it is: a C/POSIX multi-process distributed text-file system (a
+    course assignment). It consists of a central Naming Server for metadata,
+    access control and SS lookup, several Storage Servers that hold file
+    contents on disk, and an interactive terminal client. All communication
+    is plain-text TCP, and each server runs one thread per connection.
+
+    Implemented: file create/read/write/delete/info/view/stream, owner-based
+    read and write ACLs, sentence-level write locking with word insertion,
+    one-level UNDO, named in-memory checkpoints, logical folders, EXEC of file
+    lines on the NM, Trie and LRU name lookup, least-loaded file placement,
+    SS re-registration, binary metadata persistence, and file plus stdout
+    logging.
+
+    Not present: authentication, encryption, replication, automated tests,
+    CI/CD and deployment configuration.
+
+    How to run: make, then start ./naming_server 8080, then
+    ./storage_server 127.0.0.1 8080 9001 storage1, then
+    ./client 127.0.0.1 8080.
+
+    Read first: common.h (shared structs and limits), the client_handler
+    dispatchers in naming_server.c and storage_server.c (the protocol),
+    handle_get_ss_info (the NM-to-SS redirection), and
+    handle_write_start/handle_write_update (the editing semantics).
+
+    Needs further work: write-lock cleanup and isolation, metadata
+    persistence for ACL and MOVE changes, message framing, security (EXEC,
+    path handling, authentication), and tests.
+================================================================================

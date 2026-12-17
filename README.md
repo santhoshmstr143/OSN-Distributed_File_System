@@ -94,12 +94,20 @@ WRITE <filename> <sentence_idx>
 ETIRW                          # End write session
 ```
 
+- Sentence indices are 0-based; words are separated by spaces and sentences end with `.`, `!` or `?`.
+- Word indices are 1-based. The content is **inserted** before word `<word_idx>` (use `word_count + 1` to append); existing words are not replaced.
+- `<sentence_idx>` may equal the current sentence count to append a new sentence, but only if the previous sentence ends with a delimiter.
+
 Example:
 ```
 WRITE test.txt 0
-1 Hello
-3 world!
+1 Hello world.
 ETIRW
+
+WRITE test.txt 0
+2 big
+ETIRW
+# test.txt now contains: Hello big world.
 ```
 
 ### Access Control
@@ -109,12 +117,29 @@ ADDACCESS -W <filename> <username>   # Grant write access
 REMACCESS <filename> <username>      # Remove access
 ```
 
+### Folders
+```
+CREATEFOLDER <foldername>          # Create a logical folder
+MOVE <filename> <foldername>       # Move a file into a folder (owner only)
+VIEWFOLDER <foldername>            # List files in a folder
+```
+Folders are logical labels kept by the naming server; files stay in the storage server's root directory and filenames remain globally unique.
+
+### Checkpoints
+```
+CHECKPOINT <filename> <tag>        # Save a named snapshot (write access)
+VIEWCHECKPOINT <filename> <tag>    # Show a snapshot's content (read access)
+REVERT <filename> <tag>            # Restore file to a snapshot (write access)
+LISTCHECKPOINTS <filename>         # List snapshots (read access)
+```
+Checkpoints are held in storage server memory (max 20 per file) and are lost when it restarts.
+
 ### Other Commands
 ```
-LIST                           # List all users
-UNDO <filename>                # Undo last change
-EXEC <filename>                # Execute file as shell commands
-EXIT                           # Quit client
+LIST                           # List registered users
+UNDO <filename>                # Undo last write session
+EXEC <filename>                # Execute file lines as shell commands (runs on the naming server)
+EXIT / QUIT                    # Quit client (Ctrl+C also disconnects)
 ```
 
 ## Example Usage Session
@@ -144,14 +169,13 @@ Hello World.
 # User1 executes a script file
 Client> CREATE script.txt
 Client> WRITE script.txt 0
-Client: 1 echo "Hello from script"
-Client: 2 ls
+Client: 1 echo Hello from script
 Client: ETIRW
 Client> EXEC script.txt
 Hello from script
-hello.txt
-script.txt
 ```
+
+Note: EXEC runs each newline-separated line of the file, but WRITE joins content with spaces, so a file written through WRITE is executed as a single command line.
 
 ## Architecture
 
@@ -189,7 +213,7 @@ The system handles various error conditions:
 
 All operations are logged to `system.log` with timestamps and component identification:
 ```
-[2025-10-21 14:30:15] [NM] Client registered: user1
+[2025-10-21 14:30:15] [NM] Client registered [User: user1]
 [2025-10-21 14:30:20] [SS] File created
 [2025-10-21 14:30:25] [NM] Access granted
 ```
@@ -197,7 +221,7 @@ All operations are logged to `system.log` with timestamps and component identifi
 ## Data Persistence
 
 - Files are stored persistently in storage server directories
-- File metadata maintained by naming server in memory
+- File metadata maintained by naming server in memory and saved to `nm_metadata.dat` (reloaded on restart)
 - Backup copies created before write operations for UNDO support
 
 ## Concurrent Access
@@ -222,6 +246,12 @@ All operations are logged to `system.log` with timestamps and component identifi
 - Text files only
 - Sentence delimiters: . ! ?
 - No authentication/encryption (usernames are trusted)
+- Storage servers do not check permissions themselves; access control is enforced by the naming server
+- EXEC runs commands with the naming server's privileges
+- Maximum file content of ~8 KB (single 8192-byte buffer)
+- UNDO backups and checkpoints are kept in memory only
+- If a client disconnects during WRITE without `ETIRW`, the sentence lock is not released
+- ADDACCESS, REMACCESS and MOVE are not saved to disk until the next metadata save
 
 ## Clean Up
 ```bash
@@ -230,16 +260,17 @@ make clean
 
 This removes:
 - All compiled binaries
-- Log files
-- Storage directories
+- Log files (`system.log`)
+- Naming server metadata (`nm_metadata.dat`)
+- Storage directories (`storage[0-9]*`) — this deletes all stored files
 
 ## Notes
 
 - Naming server must be started before storage servers
 - Storage servers register automatically on startup
 - Each file is stored on exactly one storage server
-- Load balancing distributes files across available storage servers
-- System uses simple round-robin for load distribution
+- New files are placed on the storage server that currently holds the fewest files
+- Naming server metadata (files, folders, users) is saved to `nm_metadata.dat` after CREATE, DELETE, CREATEFOLDER and new user registration
 
 ## Troubleshooting
 
